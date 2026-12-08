@@ -1,4 +1,5 @@
 //! Local microphone capture and speech recognition. The worker owns all PCM.
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -22,6 +23,7 @@ pub(crate) enum Error {
     Model,
     Language,
     Microphone,
+    AudioFile,
     Empty,
     Worker,
     Cancelled,
@@ -32,6 +34,11 @@ pub(crate) enum Event {
     Listening,
     Transcribing,
     Done(Result<String, Error>),
+}
+
+enum Input {
+    Microphone(Arc<Live>),
+    VoiceNote(PathBuf),
 }
 
 pub(crate) struct Job {
@@ -47,6 +54,24 @@ impl Job {
         waker: Waker,
         live: Arc<Live>,
     ) -> std::io::Result<Self> {
+        Self::start(path, locale, waker, Input::Microphone(live))
+    }
+
+    pub(crate) fn voice_note(
+        model: Option<PathBuf>,
+        audio: PathBuf,
+        locale: Locale,
+        waker: Waker,
+    ) -> std::io::Result<Self> {
+        Self::start(model, locale, waker, Input::VoiceNote(audio))
+    }
+
+    fn start(
+        path: Option<PathBuf>,
+        locale: Locale,
+        waker: Waker,
+        input: Input,
+    ) -> std::io::Result<Self> {
         let (sender, events) = mpsc::channel();
         let finish = Arc::new(AtomicBool::new(false));
         let cancel = CancelToken::new();
@@ -59,7 +84,7 @@ impl Job {
                     let _ = sender.send(event);
                     waker.wake();
                 };
-                let result = run(path, locale, &stop, &token, &live, &emit);
+                let result = run(path, locale, &stop, &token, input, &emit);
                 emit(Event::Done(result));
             })?;
         Ok(Self {
@@ -151,7 +176,7 @@ fn run(
     locale: Locale,
     stop: &AtomicBool,
     cancel: &CancelToken,
-    live: &Live,
+    input: Input,
     emit: &impl Fn(Event),
 ) -> Result<String, Error> {
     let path = match path {
@@ -174,10 +199,68 @@ fn run(
         return Err(Error::Cancelled);
     }
     emit(Event::Validated(path));
-    let pcm = capture(max_ms, stop, cancel, live, emit)?;
-    emit(Event::Transcribing);
-    session.set_cancel_token(cancel);
-    transcribe(&mut session, &pcm, language(locale))
+    match input {
+        Input::Microphone(live) => {
+            let pcm = capture(max_ms, stop, cancel, &live, emit)?;
+            emit(Event::Transcribing);
+            session.set_cancel_token(cancel);
+            transcribe(&mut session, &pcm, language(locale))
+        }
+        Input::VoiceNote(audio) => {
+            session.set_cancel_token(cancel);
+            let pcm = decode_voice_note(&audio)?;
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let samples = (u64::from(SAMPLE_RATE) * max_ms / 1000).max(1) as usize;
+            transcribe_segments(&pcm, samples, cancel, |chunk| {
+                transcribe(&mut session, chunk, language(locale))
+            })
+        }
+    }
+}
+
+fn decode_voice_note(path: &Path) -> Result<Vec<f32>, Error> {
+    let limit = crate::model::ATTACHMENT_DOWNLOAD_LIMIT;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(limit + 1).read_to_end(&mut bytes))
+        .map_err(|_| Error::AudioFile)?;
+    if bytes.len() as u64 > limit {
+        return Err(Error::AudioFile);
+    }
+    let mono = crate::voice::decode(&bytes).map_err(|_| Error::AudioFile)?;
+    Ok(crate::call_audio::resample(
+        &mono,
+        crate::voice::RATE,
+        SAMPLE_RATE,
+    ))
+}
+
+fn transcribe_segments(
+    pcm: &[f32],
+    samples: usize,
+    cancel: &CancelToken,
+    mut recognize: impl FnMut(&[f32]) -> Result<String, Error>,
+) -> Result<String, Error> {
+    let mut parts = Vec::new();
+    for segment in pcm.chunks(samples) {
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        match recognize(segment) {
+            Ok(text) => parts.push(text),
+            Err(Error::Empty) => (),
+            Err(error) => return Err(error),
+        }
+    }
+    if cancel.is_cancelled() {
+        Err(Error::Cancelled)
+    } else if parts.is_empty() {
+        Err(Error::Empty)
+    } else {
+        Ok(parts.join(" "))
+    }
 }
 
 fn capture(
@@ -259,6 +342,56 @@ fn transcribe(session: &mut Session, pcm: &[f32], code: &str) -> Result<String, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transcription_covers_each_segment_including_the_tail() {
+        let token = CancelToken::new();
+        let pcm = [1.0, 1.0, 0.0, 0.0, 2.0];
+        let text = transcribe_segments(&pcm, 2, &token, |segment| match segment[0] {
+            0.0 => Err(Error::Empty),
+            1.0 => Ok("first".into()),
+            _ => Ok("last".into()),
+        });
+        assert_eq!(text, Ok("first last".into()));
+        token.cancel();
+        assert_eq!(
+            transcribe_segments(&pcm, 2, &token, |_| panic!("cancelled")),
+            Err(Error::Cancelled)
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a local GGUF, ffmpeg, and a Spanish WAV"]
+    fn transcribes_a_sent_voice_note_fixture() {
+        let model = std::env::var_os("ZAPFAST_DICTATION_MODEL").unwrap();
+        let wave = std::env::var_os("ZAPFAST_DICTATION_WAV").unwrap();
+        let audio = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(wave)
+            .args(["-ac", "1", "-ar", "48000", "-f", "f32le", "-"])
+            .output()
+            .unwrap();
+        assert!(audio.status.success());
+        let (samples, remainder) = audio.stdout.as_chunks::<4>();
+        assert!(remainder.is_empty());
+        let samples: Vec<_> = samples.iter().copied().map(f32::from_le_bytes).collect();
+        let dir = tempfile::tempdir().unwrap();
+        let note = dir.path().join("sent.ogg");
+        std::fs::write(&note, crate::voice::encode(&samples).unwrap()).unwrap();
+        let job =
+            Job::voice_note(Some(model.into()), note, Locale::Spanish, Waker::default()).unwrap();
+        loop {
+            let event = job.events.recv_timeout(Duration::from_secs(30)).unwrap();
+            if let Event::Done(result) = event {
+                let text = result.unwrap().to_lowercase();
+                assert!(
+                    text.contains("tierra") && text.contains("movimiento"),
+                    "{text}"
+                );
+                break;
+            }
+        }
+    }
 
     #[test]
     fn stereo_capture_is_mixed_and_resampled_for_inference() {

@@ -2813,6 +2813,7 @@ struct View<'a> {
     copy_rows: Option<&'a std::sync::Mutex<Vec<crate::transcript::Row>>>,
     /// How far this chat's downloading attachments have got, by message.
     download_progress: Option<&'a HashMap<String, u8>>,
+    voice_transcripts: Option<&'a HashMap<String, crate::app::VoiceTranscript>>,
 }
 
 /// How far `message`'s attachment download has got, once the worker has said.
@@ -3303,6 +3304,7 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
         copy_rows: (!app.selection.as_ref().is_some_and(|(id, _)| *id == chat.id))
             .then_some(app.copy_rows.as_ref()),
         download_progress: app.download_progress.get(&chat.id),
+        voice_transcripts: app.voice_transcripts(&chat.id),
     };
     let mut actions = Vec::new();
     let mut anchored = false;
@@ -7719,6 +7721,7 @@ pub(crate) fn list_menu(
         account_receipts_off: app.account_receipts_off,
         copy_rows: Some(app.copy_rows.as_ref()),
         download_progress: app.download_progress.get(&chat.id),
+        voice_transcripts: None,
         selecting: false,
         motion_playing: None,
         starred: marks.starred.then_some(&stars),
@@ -12063,7 +12066,13 @@ fn voice_player(
     reserve: f32,
     actions: &mut Vec<Action>,
 ) -> Option<Rect> {
+    use crate::app::VoiceTranscript;
     use crate::audio::State;
+    use crate::i18n::gettext;
+    let can_transcribe = crate::app::can_transcribe_voice_note(message);
+    let transcript = view
+        .voice_transcripts
+        .and_then(|entries| entries.get(&message.id));
     let palette = view.palette;
     let status = view.player.status(&message.id);
     let button = 36.0;
@@ -12083,7 +12092,8 @@ fn voice_player(
         - button
         - 10.0
         - if shows_chip { chip + 10.0 } else { 0.0 }
-        - if voice_note { 0.0 } else { button + 10.0 })
+        - if voice_note { 0.0 } else { button + 10.0 }
+        - if can_transcribe { button + 10.0 } else { 0.0 })
     .max(0.0);
     let bars: Vec<u8> = if !waveform.is_empty() {
         waveform.to_vec()
@@ -12353,6 +12363,43 @@ fn voice_player(
                     )
                 });
             }
+            if can_transcribe {
+                let label = match transcript {
+                    Some(VoiceTranscript::ReplaceModel) => {
+                        gettext(view.locale, "Choose GGUF model")
+                    }
+                    Some(VoiceTranscript::Failed) => gettext(view.locale, "Retry transcription"),
+                    _ => gettext(view.locale, "Transcribe"),
+                };
+                if matches!(transcript, Some(VoiceTranscript::Pending)) {
+                    waiting(ui, None);
+                } else {
+                    let enabled =
+                        !view.selecting && !matches!(transcript, Some(VoiceTranscript::Text(_)));
+                    let response = ui
+                        .add_enabled_ui(enabled, |ui| {
+                            theme::circle_button(
+                                ui,
+                                Icon::FileText,
+                                button,
+                                fill,
+                                hover,
+                                palette.accent,
+                                &label,
+                            )
+                        })
+                        .inner;
+                    if enabled {
+                        controls = controls.union(response.rect);
+                    }
+                    if response.clicked() {
+                        actions.push(Action::TranscribeVoiceNote {
+                            chat: message.chat.clone(),
+                            message: message.id.clone(),
+                        });
+                    }
+                }
+            }
         },
     );
     // Only this frame's rect: one left from an earlier frame, before the row
@@ -12375,6 +12422,15 @@ fn voice_player(
             card: None,
             chat: view.chat.id.clone(),
             message: message.id.clone(),
+        });
+    }
+    if can_transcribe && let Some(VoiceTranscript::Text(text)) = transcript {
+        ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
+            ui.add(
+                egui::Label::new(egui::RichText::new(text).color(palette.text))
+                    .wrap()
+                    .selectable(!view.selecting),
+            );
         });
     }
     // The time and ticks share the duration's line, as on the phone. A long
@@ -14311,6 +14367,7 @@ END:VCARD"
             account_receipts_off: false,
             copy_rows: Some(app.copy_rows.as_ref()),
             download_progress: None,
+            voice_transcripts: None,
             selecting: false,
             motion_playing: None,
             starred: None,

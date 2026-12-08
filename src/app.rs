@@ -678,6 +678,7 @@ pub struct App {
     /// Active voice recorder.
     pub recording: Option<Recorder>,
     pub(crate) dictation: Option<dictation::Dictation>,
+    voice_transcripts: voice_transcripts::VoiceTranscripts,
     /// A voice message the worker refused, kept with its chat so it can be
     /// sent again from that chat or discarded.
     pub(crate) unsent_voice: Option<(ChatId, Vec<f32>)>,
@@ -1708,6 +1709,7 @@ impl App {
             voice_wanted: None,
             recording: None,
             dictation: None,
+            voice_transcripts: Default::default(),
             media_hold: None,
             pauses_media: false,
             image_preview: None,
@@ -2036,6 +2038,7 @@ impl App {
 
     /// Drops App-owned pointers into the previous account's chats and media.
     fn clear_account_ui(&mut self) {
+        self.voice_transcripts = Default::default();
         self.invalidate_composer_undo();
         self.gif_request = self.gif_request.wrapping_add(1);
         self.gif_query.clear();
@@ -2240,6 +2243,7 @@ impl App {
 
     /// Updates the linked app while no window exists.
     pub fn window_gone(&mut self) {
+        self.voice_transcripts = Default::default();
         self.dictation = None;
         self.flush_open_draft();
         self.clear_chat_lock_entry();
@@ -5686,6 +5690,7 @@ impl App {
         if self.open_chat != id {
             if let Some(previous) = self.open_chat.clone() {
                 self.cancel_dictation_for(&previous);
+                self.clear_voice_transcripts_for(&previous);
             }
             self.close_info();
         }
@@ -6445,6 +6450,7 @@ impl App {
             self.jump_highlight = None;
             if let Some(previous) = self.open_chat.take() {
                 self.cancel_dictation_for(&previous);
+                self.clear_voice_transcripts_for(&previous);
                 self.save_attachment_draft(&previous);
                 let draft = std::mem::take(&mut self.composer);
                 // Text a link brought, and the reader never changed, is not
@@ -7515,6 +7521,7 @@ impl App {
             actions = std::mem::take(&mut self.actions);
         }
         self.tick_dictation();
+        self.tick_voice_transcripts();
         // A frame with no queued action still fixes the opening place, so the
         // first navigation has somewhere to return to.
         self.record_location();
@@ -7854,6 +7861,7 @@ impl App {
                 self.open_message_menu = None;
                 if let Some(chat) = self.open_chat.take() {
                     self.cancel_dictation_for(&chat);
+                    self.clear_voice_transcripts_for(&chat);
                     self.invalidate_composer_undo();
                     self.save_attachment_draft(&chat);
                     self.stop_composing(&chat);
@@ -8828,6 +8836,9 @@ impl App {
                 self.pending.clear();
                 self.pending_view_once = false;
                 self.forget_unstaged_pictures();
+            }
+            Action::TranscribeVoiceNote { chat, message } => {
+                self.start_voice_transcription(chat, message);
             }
             Action::PlayVoice { message, path } => self.play_voice(message, path),
             Action::PlayVideo { message, path } => self.play_video(message, path),
@@ -10942,6 +10953,7 @@ impl App {
             return;
         }
         self.app_lock.lock();
+        self.voice_transcripts = Default::default();
         self.dictation = None;
         // Nothing private stays readable in the tree behind the lock screen.
         self.announcer.forget_private();
@@ -12299,6 +12311,7 @@ impl App {
     }
 
     pub fn shutdown(&mut self) {
+        self.voice_transcripts = Default::default();
         self.dictation = None;
         self.call_tones.set(None);
         self.save_state();
@@ -12938,8 +12951,10 @@ fn notification_eligible(chat: &Chat, now: i64, message_at: i64) -> bool {
 
 mod calls;
 mod dictation;
+mod voice_transcripts;
 pub use calls::CallPerson;
 pub(crate) use dictation::DictationPhase;
+pub(crate) use voice_transcripts::{VoiceTranscript, can_transcribe_voice_note};
 
 /// The composer characters in `start..end`, if the range is a real one.
 fn composer_char_range(text: &str, start: usize, end: usize) -> Option<String> {

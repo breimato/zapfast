@@ -3000,6 +3000,10 @@ pub enum Action {
         message: String,
     },
     /// Plays or pauses a downloaded voice or audio message.
+    TranscribeVoiceNote {
+        chat: ChatId,
+        message: String,
+    },
     PlayVoice {
         message: String,
         path: PathBuf,

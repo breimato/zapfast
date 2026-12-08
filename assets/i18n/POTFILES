@@ -52,3 +52,4 @@ src/ui/chat_export.rs
 src/ui/voice_bar.rs
 src/app/dictation.rs
 src/dictation.rs
+src/app/voice_transcripts.rs

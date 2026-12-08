@@ -3554,6 +3554,15 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                 });
                 app.focus_composer = true;
             }
+            "voice-transcription" => {
+                let chat = SAMPLES[0].id.to_owned();
+                app.open_chat = Some(chat.clone());
+                app.preview_voice_transcript(
+                    chat,
+                    "you-voice".into(),
+                    "Let's try the new piano arrangement tomorrow.".into(),
+                );
+            }
             "dictation-loading" | "dictation-recording" => {
                 use crate::app::DictationPhase;
                 app.open_chat = Some(SAMPLES[0].id.to_owned());
@@ -10221,6 +10230,7 @@ mod tests {
             "typing",
             "composer-tools",
             "dictation",
+            "voice-transcription",
             "dictation-loading",
             "dictation-recording",
             "link-preview",
@@ -24971,6 +24981,68 @@ mod tests {
         assert!(!shapes.iter().any(|shape| matches!(
             &shape.shape, egui::Shape::Text(text) if text.galley.text() == "Transcribing…"
         )));
+    }
+
+    #[test]
+    fn sent_voice_transcript_stays_in_the_message_and_leaves_the_draft_alone() {
+        let mut app = app();
+        app.composer = "An editable draft".into();
+        let chat = SAMPLES[0].id.to_owned();
+        let conversation = app.conversations.get(&chat).unwrap();
+        let own = conversation.message("you-voice").unwrap();
+        let incoming = conversation.message("ada-voice").unwrap();
+        assert!(crate::app::can_transcribe_voice_note(own));
+        assert!(!crate::app::can_transcribe_voice_note(incoming));
+        let mut pending = own.clone();
+        pending.status = Delivery::Pending;
+        assert!(!crate::app::can_transcribe_voice_note(&pending));
+
+        app.account_mut().settings.auto_download = false;
+        app.backend.record_demo_commands();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        render(&mut app, &ctx);
+        let id = crate::ui::focus::named_button(&ctx, "Transcribe")
+            .expect("the sent voice note offers transcription");
+        let pos = ctx.read_response(id).unwrap().rect.center();
+        let press = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame_with(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerMoved(pos), press(true)],
+        );
+        frame_with(&mut app, &ctx, vec![press(false)]);
+        assert_eq!(
+            app.voice_transcripts(&chat).unwrap().get("you-voice"),
+            Some(&crate::app::VoiceTranscript::Pending)
+        );
+        assert!(
+            app.backend
+                .take_demo_commands()
+                .iter()
+                .any(|command| matches!(
+                    command,
+                    crate::backend::Command::Download { chat: target, message, manual: true, .. }
+                        if target == &chat && message == "you-voice"
+                ))
+        );
+
+        let transcript = "Let's try the new piano arrangement tomorrow.";
+        app.preview_voice_transcript(chat.clone(), "you-voice".into(), transcript.into());
+        render(&mut app, &ctx);
+        let shapes = frame_sized(&mut app, &ctx, 780.0, Vec::new());
+        assert!(shapes.iter().any(|shape| matches!(
+            &shape.shape, egui::Shape::Text(text) if text.galley.text() == transcript
+        )));
+        assert_eq!(app.composer, "An editable draft");
+        app.actions.push(crate::model::Action::CloseChat);
+        render(&mut app, &ctx);
+        assert!(app.voice_transcripts(&chat).is_none());
     }
 
     #[test]
