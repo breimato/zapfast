@@ -3554,6 +3554,22 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                 });
                 app.focus_composer = true;
             }
+            "dictation-loading" | "dictation-recording" => {
+                use crate::app::DictationPhase;
+                app.open_chat = Some(SAMPLES[0].id.to_owned());
+                app.composer = "An editable draft".to_owned();
+                let phase = if part == "dictation-loading" {
+                    DictationPhase::Loading
+                } else {
+                    DictationPhase::Listening
+                };
+                app.preview_dictation_capture(phase);
+            }
+            "dictation" => {
+                app.open_chat = Some(SAMPLES[0].id.to_owned());
+                app.composer = "An editable draft".to_owned();
+                app.start_dictation(false);
+            }
             "composer-tools" => {
                 app.open_chat = Some(SAMPLES[0].id.to_owned());
                 app.composer_tools_open = true;
@@ -10204,6 +10220,9 @@ mod tests {
             "sticker-pack-view",
             "typing",
             "composer-tools",
+            "dictation",
+            "dictation-loading",
+            "dictation-recording",
             "link-preview",
             "link-preview,light",
             "link-preview-loading",
@@ -24040,11 +24059,12 @@ mod tests {
         render(&mut app, &ctx);
         let bubble = crate::ui::conversation::bubble_id(&group, "plain-group-message");
         assert!(!ctx.read_response(bubble).unwrap().sense.is_focusable());
-        for _ in 0..2 {
+        use crate::ui::focus::Stop;
+        for stop in [Stop::Dictate, Stop::Send, Stop::Attach] {
             frame_sized(&mut app, &ctx, 780.0, tab());
             render(&mut app, &ctx);
+            assert_eq!(focused_stop(&ctx), Some(stop));
         }
-        assert_eq!(focused_stop(&ctx), Some(crate::ui::focus::Stop::Attach));
         assert!(ring(&ctx).is_some());
         frame_with(
             &mut app,
@@ -24880,6 +24900,124 @@ mod tests {
     }
 
     #[test]
+    fn dictation_recording_uses_the_voice_waveform_and_its_own_actions() {
+        use crate::{app::DictationPhase, ui::focus};
+
+        let mut app = app();
+        app.composer = "An editable draft".into();
+        app.preview_dictation_capture(DictationPhase::Loading);
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        render(&mut app, &ctx);
+
+        let wave_id = crate::ui::conversation::recording_wave_id();
+        let wave = ctx
+            .data(|data| data.get_temp::<egui::Rect>(wave_id))
+            .unwrap();
+        assert!(wave.width() > 400.0);
+        let discard = ctx
+            .read_response(focus::named_button(&ctx, "Discard").unwrap())
+            .unwrap();
+        let finish = ctx
+            .read_response(focus::named_button(&ctx, "Finish dictation").unwrap())
+            .unwrap();
+        assert!(discard.rect.right() < wave.left());
+        assert!(wave.right() < finish.rect.left());
+        assert!(discard.enabled());
+        assert!(!finish.enabled());
+        assert!(focus::control(&ctx, focus::Stop::Composer).is_none());
+
+        app.preview_dictation_capture(DictationPhase::Listening);
+        render(&mut app, &ctx);
+        let recording_wave = ctx
+            .data(|data| data.get_temp::<egui::Rect>(wave_id))
+            .unwrap();
+        assert_eq!(wave, recording_wave);
+        let finish = ctx
+            .read_response(focus::named_button(&ctx, "Finish dictation").unwrap())
+            .unwrap();
+        assert!(finish.enabled());
+
+        let pos = discard.rect.center();
+        let press = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame_with(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerMoved(pos), press(true)],
+        );
+        frame_with(&mut app, &ctx, vec![press(false)]);
+        assert!(app.dictation.is_none());
+        assert_eq!(app.composer, "An editable draft");
+    }
+
+    #[test]
+    fn dictation_returns_to_the_draft_without_a_transcription_panel() {
+        use crate::{app::DictationPhase, ui::focus};
+
+        let mut app = app();
+        app.composer = "An editable draft".into();
+        app.preview_dictation_capture(DictationPhase::Transcribing);
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        render(&mut app, &ctx);
+        let shapes = frame_sized(&mut app, &ctx, 780.0, Vec::new());
+        assert!(focus::control(&ctx, focus::Stop::Composer).is_some());
+        assert_eq!(app.composer, "An editable draft");
+        assert!(!shapes.iter().any(|shape| matches!(
+            &shape.shape, egui::Shape::Text(text) if text.galley.text() == "Transcribing…"
+        )));
+    }
+
+    #[test]
+    fn dictation_is_beside_the_voice_or_send_button() {
+        use crate::ui::focus::{self, Stop};
+
+        for draft in ["", "An editable draft"] {
+            let mut app = app();
+            app.composer = draft.into();
+            let ctx = egui::Context::default();
+            app.attach(&ctx);
+            render(&mut app, &ctx);
+            let button = |stop| {
+                ctx.read_response(focus::control(&ctx, stop).unwrap())
+                    .unwrap()
+                    .rect
+            };
+            let dictate = button(Stop::Dictate);
+            let send = button(Stop::Send);
+            assert!(dictate.right() <= send.left());
+            assert!((send.left() - dictate.right()) < 12.0);
+            assert!((dictate.center().y - send.center().y).abs() < 1.0);
+
+            let pos = dictate.center();
+            let press = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame_with(
+                &mut app,
+                &ctx,
+                vec![egui::Event::PointerMoved(pos), press(true)],
+            );
+            frame_with(&mut app, &ctx, vec![press(false)]);
+            assert!(
+                app.dictation
+                    .as_ref()
+                    .is_some_and(|state| { state.phase == crate::app::DictationPhase::Setup })
+            );
+            assert_eq!(app.composer, draft);
+            assert!(app.recording.is_none());
+        }
+    }
+
+    #[test]
     fn the_plus_menu_sends_files_or_creates_a_poll_and_closes() {
         let click = |app: &mut App, ctx: &egui::Context, pos: egui::Pos2| {
             let press = |pressed| egui::Event::PointerButton {
@@ -25103,6 +25241,7 @@ mod tests {
             // the app menu.
             let expected = vec![
                 Stop::Composer,
+                Stop::Dictate,
                 Stop::Send,
                 Stop::Attach,
                 Stop::Emoji,
@@ -25220,6 +25359,7 @@ mod tests {
                     controls.iter().map(|(stop, _)| *stop).collect::<Vec<_>>(),
                     [
                         Stop::Composer,
+                        Stop::Dictate,
                         Stop::Send,
                         Stop::Attach,
                         Stop::Emoji,

@@ -656,7 +656,7 @@ type Take = fn(&AtomicBool, &Live, &dyn Fn()) -> Result<Vec<f32>, String>;
 /// What a take shows while it records: a loudness per 50 ms, and when the
 /// microphone first delivered sound.
 #[derive(Default)]
-struct Live {
+pub(crate) struct Live {
     levels: Mutex<Vec<f32>>,
     /// Unset while the device wakes: a USB microphone the system suspended
     /// takes a few hundred milliseconds to deliver its first samples, and
@@ -673,8 +673,44 @@ impl Live {
             .push(level);
     }
 
-    fn begin(&self) {
+    pub(crate) fn begin(&self) {
         let _ = self.began.set(Instant::now());
+    }
+
+    pub(crate) fn listening(&self) -> bool {
+        self.began.get().is_some()
+    }
+
+    pub(crate) fn elapsed(&self) -> Duration {
+        self.began.get().map_or(Duration::ZERO, Instant::elapsed)
+    }
+
+    pub(crate) fn levels(&self) -> Vec<f32> {
+        self.levels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn measure(&self, samples: &[f32]) {
+        let rms = (samples.iter().map(|sample| sample * sample).sum::<f32>()
+            / samples.len() as f32)
+            .sqrt();
+        self.push(rms);
+    }
+
+    #[cfg(any(test, feature = "demo"))]
+    pub(crate) fn rehearsal() -> Self {
+        let levels: Vec<f32> = (0..90)
+            .map(|index| 0.05 + 0.2 * ((index as f32 * 0.6).sin().abs()))
+            .collect();
+        Self {
+            levels: Mutex::new(levels),
+            began: Instant::now()
+                .checked_sub(Duration::from_millis(4_500))
+                .map(std::sync::OnceLock::from)
+                .unwrap_or_default(),
+        }
     }
 }
 
@@ -745,19 +781,9 @@ impl Recorder {
     /// Simulated recorder for demos and tests.
     #[cfg(any(test, feature = "demo"))]
     pub fn rehearsal() -> Self {
-        let levels: Vec<f32> = (0..90)
-            .map(|index| 0.05 + 0.2 * ((index as f32 * 0.6).sin().abs()))
-            .collect();
-        let live = Live {
-            levels: Mutex::new(levels),
-            began: Instant::now()
-                .checked_sub(Duration::from_millis(4_500))
-                .map(std::sync::OnceLock::from)
-                .unwrap_or_default(),
-        };
         Self {
             stop: Arc::new(AtomicBool::new(true)),
-            live: Arc::new(live),
+            live: Arc::new(Live::rehearsal()),
             stepped: Default::default(),
             outcome: Default::default(),
             thread: None,
@@ -775,15 +801,12 @@ impl Recorder {
     /// How long the take has recorded sound: zero while the microphone
     /// wakes.
     pub fn elapsed(&self) -> Duration {
-        self.live
-            .began
-            .get()
-            .map_or(Duration::ZERO, Instant::elapsed)
+        self.live.elapsed()
     }
 
     /// Whether sound has started to arrive, so what is said now is recorded.
     pub fn listening(&self) -> bool {
-        self.live.began.get().is_some()
+        self.live.listening()
     }
 
     /// Stops new levels from asking for a frame of their own while
@@ -798,11 +821,7 @@ impl Recorder {
     }
 
     pub fn levels(&self) -> Vec<f32> {
-        self.live
-            .levels
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
+        self.live.levels()
     }
 
     /// Error that stopped recording early.
@@ -934,7 +953,7 @@ fn record_from<M: Iterator<Item = f32>>(
 }
 
 /// Samples in 50 ms of interleaved audio: one loudness for the live bars.
-fn chunk_len(channels: u16, rate: u32) -> usize {
+pub(crate) fn chunk_len(channels: u16, rate: u32) -> usize {
     (rate as usize * usize::from(channels) / 20).max(1)
 }
 
@@ -991,9 +1010,7 @@ fn capture(
         let mut measured = false;
         while pending >= chunk {
             let end = heard.len() - (pending - chunk);
-            let samples = &heard[end - chunk..end];
-            let loudness = (samples.iter().map(|s| s * s).sum::<f32>() / chunk as f32).sqrt();
-            live.push(loudness);
+            live.measure(&heard[end - chunk..end]);
             pending -= chunk;
             measured = true;
         }

@@ -3041,6 +3041,10 @@ pub enum Action {
         path: PathBuf,
     },
     /// Starts, cancels, or sends a voice recording.
+    StartDictation,
+    ChooseDictationModel,
+    FinishDictation,
+    CancelDictation,
     StartRecording,
     CancelRecording,
     SendRecording,

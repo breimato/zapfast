@@ -389,6 +389,7 @@ impl App {
         let generation = crate::calls::next_generation();
         let cancel = Arc::new(AtomicBool::new(false));
         let group = crate::model::ChatKind::from_id(&chat) == crate::model::ChatKind::Group;
+        self.dictation = None;
         self.backend.send(Command::StartCall {
             chat: chat.clone(),
             video,
@@ -416,6 +417,7 @@ impl App {
         }
         let generation = crate::calls::next_generation();
         let cancel = Arc::new(AtomicBool::new(false));
+        self.dictation = None;
         self.backend.send(Command::JoinCallLink {
             token,
             video,
@@ -706,6 +708,7 @@ impl App {
                     && self.call_answering != Some(call.generation)
                 {
                     self.call_answering = Some(call.generation);
+                    self.dictation = None;
                     self.send_call_command(Command::AnswerCall);
                 }
             }

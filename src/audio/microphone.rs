@@ -5,8 +5,8 @@
 //! working (`maintain`) as it reads. Open and read on that one thread, never the UI thread:
 //! opening the default input on PipeWire can wait for its server.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use fastframe_audio::{Capture, Device, Input, InputOptions, Maintained};
@@ -41,6 +41,44 @@ impl Capture for Tap {
     }
 }
 
+// Existing audio features can coexist as before. Dictation takes exclusive
+// capture, and a call can wait on its audio thread while cancellation releases it.
+static CAPTURES: Mutex<usize> = Mutex::new(0);
+static CAPTURE_RELEASED: Condvar = Condvar::new();
+const DICTATION: usize = usize::MAX;
+
+struct CaptureLease;
+
+impl CaptureLease {
+    fn acquire(dictation: bool) -> Result<Self, String> {
+        let mut count = CAPTURES.lock().unwrap_or_else(|p| p.into_inner());
+        if dictation {
+            if *count != 0 {
+                return Err("The microphone is in use".to_owned());
+            }
+            *count = DICTATION;
+        } else {
+            count = CAPTURE_RELEASED
+                .wait_while(count, |count| *count == DICTATION)
+                .unwrap_or_else(|p| p.into_inner());
+            *count += 1;
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for CaptureLease {
+    fn drop(&mut self) {
+        let mut count = CAPTURES.lock().unwrap_or_else(|p| p.into_inner());
+        if *count == DICTATION {
+            *count = 0;
+            CAPTURE_RELEASED.notify_all();
+        } else {
+            *count -= 1;
+        }
+    }
+}
+
 /// An open microphone. Its samples come interleaved in the channel count and at the rate it
 /// opened with; an iterator that answers `None` while nothing new has arrived.
 pub struct Microphone {
@@ -53,6 +91,7 @@ pub struct Microphone {
     label: &'static str,
     lost: bool,
     maintained: Instant,
+    _lease: CaptureLease,
 }
 
 impl Microphone {
@@ -60,6 +99,24 @@ impl Microphone {
     /// the system's volume mixer. Blocks while the device opens, and may make the system ask the
     /// person for the microphone.
     pub fn open(device: Device, label: &'static str, call: bool) -> Result<Self, String> {
+        Self::open_with_lease(device, label, call, CaptureLease::acquire(false)?)
+    }
+
+    pub(crate) fn open_dictation() -> Result<Self, String> {
+        Self::open_with_lease(
+            Device::Default,
+            "dictation",
+            false,
+            CaptureLease::acquire(true)?,
+        )
+    }
+
+    fn open_with_lease(
+        device: Device,
+        label: &'static str,
+        call: bool,
+        lease: CaptureLease,
+    ) -> Result<Self, String> {
         let follow_default = matches!(device, Device::Default);
         let (producer, ring) = rtrb::RingBuffer::new(RING_SAMPLES);
         let rate = Arc::new(AtomicU32::new(0));
@@ -96,6 +153,7 @@ impl Microphone {
             label,
             lost: false,
             maintained: Instant::now(),
+            _lease: lease,
         })
     }
 

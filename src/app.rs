@@ -677,6 +677,7 @@ pub struct App {
     voice_wanted: Option<(ChatId, String, Instant)>,
     /// Active voice recorder.
     pub recording: Option<Recorder>,
+    pub(crate) dictation: Option<dictation::Dictation>,
     /// A voice message the worker refused, kept with its chat so it can be
     /// sent again from that chat or discarded.
     pub(crate) unsent_voice: Option<(ChatId, Vec<f32>)>,
@@ -1706,6 +1707,7 @@ impl App {
             voice_clip_chat: None,
             voice_wanted: None,
             recording: None,
+            dictation: None,
             media_hold: None,
             pauses_media: false,
             image_preview: None,
@@ -1956,6 +1958,7 @@ impl App {
         self.reply_to = None;
         self.editing = None;
         self.recording = None;
+        self.dictation = None;
         self.emoji_start = None;
         self.mention_start = None;
     }
@@ -2237,6 +2240,7 @@ impl App {
 
     /// Updates the linked app while no window exists.
     pub fn window_gone(&mut self) {
+        self.dictation = None;
         self.flush_open_draft();
         self.clear_chat_lock_entry();
         if self.dialog == Some(Dialog::UnlockLockedChats) {
@@ -5680,6 +5684,9 @@ impl App {
     /// the chat it was opened over, and goes with it.
     fn set_open_chat(&mut self, id: Option<ChatId>) {
         if self.open_chat != id {
+            if let Some(previous) = self.open_chat.clone() {
+                self.cancel_dictation_for(&previous);
+            }
             self.close_info();
         }
         self.open_chat = id;
@@ -6437,6 +6444,7 @@ impl App {
             self.emoji_jump = None;
             self.jump_highlight = None;
             if let Some(previous) = self.open_chat.take() {
+                self.cancel_dictation_for(&previous);
                 self.save_attachment_draft(&previous);
                 let draft = std::mem::take(&mut self.composer);
                 // Text a link brought, and the reader never changed, is not
@@ -7506,6 +7514,7 @@ impl App {
             }
             actions = std::mem::take(&mut self.actions);
         }
+        self.tick_dictation();
         // A frame with no queued action still fixes the opening place, so the
         // first navigation has somewhere to return to.
         self.record_location();
@@ -7623,6 +7632,9 @@ impl App {
                 }
             }
             Action::Open(page) => {
+                if !matches!(page, Page::Chats | Page::Calls) {
+                    self.dictation = None;
+                }
                 let opens_chats = page == Page::Chats;
                 // Privacy can change on the phone at any time, and nothing
                 // announces it: read it again whenever Settings opens.
@@ -7841,6 +7853,7 @@ impl App {
                 self.picked_call = None;
                 self.open_message_menu = None;
                 if let Some(chat) = self.open_chat.take() {
+                    self.cancel_dictation_for(&chat);
                     self.invalidate_composer_undo();
                     self.save_attachment_draft(&chat);
                     self.stop_composing(&chat);
@@ -7872,6 +7885,7 @@ impl App {
                 text,
                 quoting,
             } => {
+                self.cancel_dictation_for(&chat);
                 self.send_text(chat, text, quoting);
                 self.reply_to = None;
             }
@@ -8713,7 +8727,12 @@ impl App {
                 chat,
                 caption,
                 mentions,
-            } => self.send_pending(account, chat, caption, mentions),
+            } => {
+                if account == self.account().id {
+                    self.cancel_dictation_for(&chat);
+                }
+                self.send_pending(account, chat, caption, mentions);
+            }
             Action::RemovePending(index) => {
                 if index < self.pending.len() {
                     self.pending.remove(index);
@@ -8852,8 +8871,19 @@ impl App {
                 self.sync_voice_speed();
                 self.mark_settings_dirty();
             }
+            Action::StartDictation => self.start_dictation(false),
+            Action::ChooseDictationModel => self.start_dictation(true),
+            Action::FinishDictation => {
+                self.finish_dictation();
+                self.refocus_composer(ctx);
+            }
+            Action::CancelDictation => {
+                self.dictation = None;
+                self.refocus_composer(ctx);
+            }
             Action::StartRecording => {
                 if self.open_chat.is_some() && self.recording.is_none() {
+                    self.dictation = None;
                     self.picker = None;
                     self.composer_tools_open = false;
                     // An offline demo never opens the microphone.
@@ -10912,6 +10942,7 @@ impl App {
             return;
         }
         self.app_lock.lock();
+        self.dictation = None;
         // Nothing private stays readable in the tree behind the lock screen.
         self.announcer.forget_private();
         self.window_focused = false;
@@ -11119,7 +11150,10 @@ impl App {
         if let Some(recorder) = &self.recording {
             recorder.set_stepped(stepped);
         }
-        if self.player.is_playing() || self.recording.is_some() {
+        if self.player.is_playing()
+            || self.recording.is_some()
+            || self.dictation_meter().is_some_and(|(_, ready)| ready)
+        {
             self.waker.wake_after(if stepped {
                 crate::motion::STEP
             } else {
@@ -12265,6 +12299,7 @@ impl App {
     }
 
     pub fn shutdown(&mut self) {
+        self.dictation = None;
         self.call_tones.set(None);
         self.save_state();
         self.flush_open_draft();
@@ -12902,7 +12937,9 @@ fn notification_eligible(chat: &Chat, now: i64, message_at: i64) -> bool {
 }
 
 mod calls;
+mod dictation;
 pub use calls::CallPerson;
+pub(crate) use dictation::DictationPhase;
 
 /// The composer characters in `start..end`, if the range is a real one.
 fn composer_char_range(text: &str, start: usize, end: usize) -> Option<String> {
@@ -15098,7 +15135,7 @@ mod tests {
     }
 
     /// Two accounts, the second with a recording backend; the first on screen.
-    fn two_accounts(
+    pub(super) fn two_accounts(
         directory: &std::path::Path,
     ) -> (App, tokio::sync::mpsc::UnboundedReceiver<Command>) {
         let dirs = AppDirs::under(directory);

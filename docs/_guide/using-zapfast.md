@@ -158,6 +158,21 @@ Availability depends on what the phone sends; messages deleted for you stay
 deleted. This action does not require unlinking your account or clearing the
 archive.
 
+### Dictate a message
+
+Choose **Dictate** beside the voice message or send button. On first use, download the
+suggested Cohere Transcribe 2 Nano model (335 MB) in your browser and choose
+its GGUF file. ZapFast remembers the file's location and uses the interface
+language. If the file moves or the model lacks that language, choose another
+GGUF from the composer.
+
+Speak while the timer and waveform show the recording. Press the arrow to
+finish dictation. ZapFast stops listening after 30 seconds or at
+the model's shorter limit. The transcript is added after any text already
+in the draft. You can edit it and send it as usual. The trash button discards
+the take. Editing an existing message, leaving the chat, or sending the draft
+ends dictation. Audio is held in memory and transcribed on your device.
+
 ## Selecting messages
 
 Choose **Select messages** in the chat's menu (the three dots at the top),

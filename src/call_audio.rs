@@ -98,7 +98,7 @@ const ECHO_REPORT: Duration = Duration::from_secs(10);
 // ---------------------------------------------------------------------------
 
 /// Mixes interleaved device samples down to one channel.
-fn mono(interleaved: &[f32], channels: u16) -> Vec<f32> {
+pub(crate) fn mono(interleaved: &[f32], channels: u16) -> Vec<f32> {
     let channels = usize::from(channels.max(1));
     if channels == 1 {
         return interleaved.to_vec();

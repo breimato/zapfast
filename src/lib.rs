@@ -26,6 +26,7 @@ pub mod clipboard;
 #[cfg(any(test, feature = "demo"))]
 pub mod demo;
 pub mod diagnostics;
+mod dictation;
 pub mod emoji;
 pub mod geo;
 pub mod group_admin;

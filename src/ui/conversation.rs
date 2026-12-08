@@ -1603,6 +1603,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
                 });
                 return;
             }
+            dictation_strip(app, ui);
             // A refused voice message waits in its own chat only.
             let unsent_voice = app
                 .unsent_voice
@@ -1670,7 +1671,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
                 };
                 (has_focus && typed(":"), has_focus && typed("@"))
             });
-            if app.recording.is_some() {
+            if app.recording.is_some() || app.dictation_meter().is_some() {
                 widgets::raised(ui, &palette, composer_pill(&palette), |ui| {
                     recording_strip(app, ui)
                 });
@@ -1718,6 +1719,8 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
                 .round()
                 .max(COMPOSER_CONTROL);
             let button_width = if review_send.is_some() { 0.0 } else { line };
+            let show_dictation = review_send.is_none() && app.editing.is_none();
+            let dictation_width = if show_dictation { line + ui.spacing().item_spacing.x } else { 0.0 };
             let view_once = app.editing.is_none()
                 && (app.pending_supports_view_once() || app.pending_view_once);
             let view_once_width = if view_once { COMPOSER_CONTROL + ui.spacing().item_spacing.x } else { 0.0 };
@@ -1796,7 +1799,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
                 }
                 // The send button closes the row, flush with the field's end.
                 let field_width =
-                    (ui.available_width() - button_width - view_once_width - ui.spacing().item_spacing.x).max(0.0);
+                    (ui.available_width() - button_width - dictation_width - view_once_width - ui.spacing().item_spacing.x).max(0.0);
                 // The ink is centred on the controls, not the line box: the
                 // span from a capital's top to a descender's bottom sits as far
                 // from the field's top as from its bottom. Inter's box leaves
@@ -2104,6 +2107,26 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
                 } else {
                     (palette.surface, palette.surface_hover, palette.dim)
                 };
+                if show_dictation {
+                    let available = app.dictation.is_none() && !app.call_live();
+                    let dictate = crate::i18n::gettext(app.locale, "Dictate");
+                    let button = last_line(ui, line, |ui| {
+                        ui.add_enabled_ui(available, |ui| {
+                            theme::circle_button(
+                                ui,
+                                Icon::FileText,
+                                line,
+                                palette.surface,
+                                palette.surface_hover,
+                                palette.secondary,
+                                &dictate,
+                            )
+                        }).inner
+                    });
+                    if button.tab_stop(Stop::Dictate).clicked() {
+                        app.actions.push(Action::StartDictation);
+                    }
+                }
                 if review_send.is_none() {
                 last_line(ui, line, |ui| if !ready && app.editing.is_none() {
                     // An empty composer changes the send button to record.
@@ -2314,6 +2337,51 @@ fn composer_pill(palette: &Palette) -> Frame {
             top: COMPOSER_INSET,
             bottom: COMPOSER_INSET,
         })
+}
+
+fn dictation_strip(app: &mut App, ui: &mut egui::Ui) {
+    use crate::app::DictationPhase;
+    use crate::dictation::{Error, MODEL_URL};
+    use crate::i18n::gettext;
+
+    let Some(phase) = app.dictation.as_ref().map(|state| state.phase) else {
+        return;
+    };
+    let palette = app.palette;
+    let locale = app.locale;
+    let label = match phase {
+        DictationPhase::Setup => gettext(locale, "Choose a local speech model to start dictating."),
+        DictationPhase::Loading | DictationPhase::Listening | DictationPhase::Transcribing => {
+            return;
+        }
+        DictationPhase::Replace(Error::Language) => gettext(
+            locale,
+            "This model does not support the interface language.",
+        ),
+        DictationPhase::Replace(_) => gettext(
+            locale,
+            "The saved dictation model is missing or incompatible.",
+        ),
+    };
+    widgets::raised(ui, &palette, strip_frame(&palette), |ui| {
+        ui.set_width(ui.available_width().max(0.0));
+        ui.label(label);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .link(gettext(locale, "Get Cohere Transcribe 2 Nano (335 MB)"))
+                .clicked()
+            {
+                app.actions.push(Action::OpenUrl(MODEL_URL.to_owned()));
+            }
+            if ui.button(gettext(locale, "Choose GGUF model")).clicked() {
+                app.actions.push(Action::ChooseDictationModel);
+            }
+            if ui.button(gettext(locale, "Cancel")).clicked() {
+                app.actions.push(Action::CancelDictation);
+            }
+        });
+    });
+    ui.add_space(STRIP_GAP);
 }
 
 /// The plus menu beside the composer: send files, documents or a location,
@@ -12322,13 +12390,33 @@ fn voice_player(
         })
 }
 
-/// Voice-recording controls and live waveform.
+/// Shared capture controls and live waveform.
 fn recording_strip(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
-    let (elapsed, levels, listening) = match app.recording.as_ref() {
-        Some(recorder) => (recorder.elapsed(), recorder.levels(), recorder.listening()),
-        None => return,
-    };
+    let (elapsed, levels, listening, discard, finish, label, can_finish) =
+        if let Some(recorder) = &app.recording {
+            (
+                recorder.elapsed(),
+                recorder.levels(),
+                recorder.listening(),
+                Action::CancelRecording,
+                Action::SendRecording,
+                crate::i18n::gettext(app.locale, "Send"),
+                true,
+            )
+        } else if let Some((meter, ready)) = app.dictation_meter() {
+            (
+                meter.elapsed(),
+                meter.levels(),
+                meter.listening(),
+                Action::CancelDictation,
+                Action::FinishDictation,
+                crate::i18n::gettext(app.locale, "Finish dictation"),
+                ready,
+            )
+        } else {
+            return;
+        };
     // As tall as the one-line composer it replaces, so the field keeps its
     // height while recording.
     let line_height = ui
@@ -12358,7 +12446,7 @@ fn recording_strip(app: &mut App, ui: &mut egui::Ui) {
             )
             .clicked()
             {
-                app.actions.push(Action::CancelRecording);
+                app.actions.push(discard);
             }
             // The light pulses red once sound arrives; while the microphone
             // wakes it stays dim, and the time at zero.
@@ -12394,18 +12482,21 @@ fn recording_strip(app: &mut App, ui: &mut egui::Ui) {
                     palette.accent,
                 );
             }
-            if theme::circle_button(
-                ui,
-                Icon::Send,
-                button,
-                palette.accent,
-                palette.accent_hover,
-                palette.on_accent,
-                crate::i18n::gettext(app.locale, "Send").as_ref(),
-            )
-            .clicked()
-            {
-                app.actions.push(Action::SendRecording);
+            let arrow = ui
+                .add_enabled_ui(can_finish, |ui| {
+                    theme::circle_button(
+                        ui,
+                        Icon::Send,
+                        button,
+                        palette.accent,
+                        palette.accent_hover,
+                        palette.on_accent,
+                        &label,
+                    )
+                })
+                .inner;
+            if arrow.clicked() {
+                app.actions.push(finish);
             }
         },
     );
