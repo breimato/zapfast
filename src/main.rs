@@ -84,7 +84,7 @@ struct Cli {
 
     /// Demo view: `chat`, `phone-menu`, `empty`, `settings`, `login`,
     /// `pair`, `shortcuts`, `about`, `info`, `mention`, `voice-presence`, `light`, or a comma-separated
-    /// mix such as `chat,light`.
+    /// mix such as `chat,light`. Use `voice-microphone` to record your own notes in the offline chat.
     #[cfg(feature = "demo")]
     #[arg(long)]
     demo_page: Option<String>,

@@ -12365,17 +12365,17 @@ fn voice_player(
             }
             if can_transcribe {
                 let label = match transcript {
-                    Some(VoiceTranscript::ReplaceModel) => {
-                        gettext(view.locale, "Choose GGUF model")
-                    }
                     Some(VoiceTranscript::Failed) => gettext(view.locale, "Retry transcription"),
                     _ => gettext(view.locale, "Transcribe"),
                 };
                 if matches!(transcript, Some(VoiceTranscript::Pending)) {
                     waiting(ui, None);
                 } else {
-                    let enabled =
-                        !view.selecting && !matches!(transcript, Some(VoiceTranscript::Text(_)));
+                    let enabled = !view.selecting
+                        && !matches!(
+                            transcript,
+                            Some(VoiceTranscript::Text(_) | VoiceTranscript::Setup(_))
+                        );
                     let response = ui
                         .add_enabled_ui(enabled, |ui| {
                             theme::circle_button(
@@ -12422,6 +12422,29 @@ fn voice_player(
             card: None,
             chat: view.chat.id.clone(),
             message: message.id.clone(),
+        });
+    }
+    if let Some(VoiceTranscript::Setup(reason)) = transcript {
+        ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
+            ui.set_width(width);
+            let prompt = match reason {
+                Some(crate::dictation::Error::Language) => gettext(view.locale, "This model does not support the interface language."),
+                Some(_) => gettext(view.locale, "The saved dictation model is missing or incompatible."),
+                None => gettext(view.locale, "Transcribing voice messages requires a speech model on your device."),
+            };
+            ui.label(prompt);
+            ui.label(gettext(view.locale, "Download the model, then choose its GGUF file. If you already have the file, you can choose it now."));
+            if ui.link(gettext(view.locale, "Get Cohere Transcribe 2 Nano (335 MB)")).clicked() {
+                actions.push(Action::OpenUrl(crate::dictation::MODEL_URL.to_owned()));
+            }
+            ui.horizontal_wrapped(|ui| {
+                if ui.button(gettext(view.locale, "Choose GGUF model")).clicked() {
+                    actions.push(Action::ChooseVoiceNoteModel { chat: message.chat.clone(), message: message.id.clone() });
+                }
+                if ui.button(gettext(view.locale, "Cancel")).clicked() {
+                    actions.push(Action::DismissVoiceNoteSetup { chat: message.chat.clone(), message: message.id.clone() });
+                }
+            });
         });
     }
     if can_transcribe && let Some(VoiceTranscript::Text(text)) = transcript {

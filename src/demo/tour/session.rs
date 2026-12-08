@@ -268,7 +268,15 @@ pub fn respond(app: &mut App) {
                 samples,
                 quoting,
             } => {
-                let path = app.dirs.media_cache_dir().join("tour-voice.ogg");
+                // Keep the first take's stable tour target and each later take's own audio.
+                let dir = app.dirs.media_cache_dir();
+                let mut take = 1;
+                let mut id = String::from("tour-voice");
+                while dir.join(format!("{id}.ogg")).exists() {
+                    take += 1;
+                    id = format!("tour-voice-{take}");
+                }
+                let path = dir.join(format!("{id}.ogg"));
                 let Ok(bytes) = crate::voice::encode(&samples) else {
                     continue;
                 };
@@ -289,7 +297,7 @@ pub fn respond(app: &mut App) {
                         waveform: crate::voice::waveform(&samples),
                     },
                 );
-                row.id = "tour-voice".into();
+                row.id = id;
                 row.quoted = quoting.and_then(|id| quote(app, &chat, id));
                 append(app, row);
             }

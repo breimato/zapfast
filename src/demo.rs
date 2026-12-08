@@ -3833,7 +3833,8 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                     }
                 }
             }
-            "voice" => {
+            "voice" | "voice-microphone" => {
+                app.demo_microphone = part == "voice-microphone";
                 // Use a valid clip for playback tests.
                 let tone: Vec<f32> = (0..crate::voice::RATE * 6)
                     .map(|i| {
@@ -24984,6 +24985,94 @@ mod tests {
     }
 
     #[test]
+    fn consecutive_demo_voice_notes_keep_separate_recordings_and_widgets() {
+        let mut app = app();
+        let chat = app.open_chat.clone().unwrap();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        for duration in [1, 2] {
+            app.recording = Some(crate::audio::Recorder::recorded_fixture(
+                vec![0.1; duration * crate::voice::RATE as usize],
+            ));
+            app.actions.push(crate::model::Action::SendRecording);
+            render(&mut app, &ctx);
+            crate::demo::tour::respond(&mut app);
+        }
+        let notes = &app.conversations[&chat].messages;
+        let [first, second] = &notes[notes.len() - 2..] else {
+            unreachable!()
+        };
+        assert_ne!(first.id, second.id);
+        let path =
+            |note: &crate::model::Message| note.content.media().unwrap().path.clone().unwrap();
+        assert_ne!(path(first), path(second));
+        let lengths = [first, second].map(|note| {
+            crate::voice::decode(&std::fs::read(path(note)).unwrap())
+                .unwrap()
+                .len()
+        });
+        assert!(lengths[1] > lengths[0]);
+        for id in [first.id.clone(), second.id.clone()] {
+            app.actions.push(crate::model::Action::TranscribeVoiceNote {
+                chat: chat.clone(),
+                message: id.clone(),
+            });
+            render(&mut app, &ctx);
+            assert_eq!(
+                app.voice_transcripts(&chat).unwrap().get(&id),
+                Some(&crate::app::VoiceTranscript::Setup(None))
+            );
+        }
+        ctx.options_mut(|opt| opt.warn_on_id_clash = true);
+        let shapes = frame_sized(&mut app, &ctx, 780.0, Vec::new());
+        assert!(!shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text().contains("🔥"))));
+    }
+
+    #[test]
+    #[ignore = "requires a local GGUF and a Spanish Ogg/Opus speech fixture"]
+    fn transcribes_two_separately_sent_spanish_notes() {
+        use crate::app::VoiceTranscript;
+        let mut app = app();
+        app.locale = crate::i18n::Locale::Spanish;
+        app.settings.dictation_model =
+            Some(std::env::var_os("ZAPFAST_DICTATION_MODEL").unwrap().into());
+        let samples = crate::voice::decode(
+            &std::fs::read(std::env::var_os("ZAPFAST_VOICE_NOTE_OGG").unwrap()).unwrap(),
+        )
+        .unwrap();
+        let chat = app.open_chat.clone().unwrap();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        for _ in 0..2 {
+            app.recording = Some(crate::audio::Recorder::recorded_fixture(samples.clone()));
+            app.actions.push(crate::model::Action::SendRecording);
+            render(&mut app, &ctx);
+            crate::demo::tour::respond(&mut app);
+            let id = app.conversations[&chat].messages.last().unwrap().id.clone();
+            app.actions.push(crate::model::Action::TranscribeVoiceNote {
+                chat: chat.clone(),
+                message: id.clone(),
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            loop {
+                render(&mut app, &ctx);
+                match &app.voice_transcripts(&chat).unwrap()[&id] {
+                    VoiceTranscript::Text(text) => {
+                        let text = text.to_lowercase();
+                        assert!(text.contains("tierra") && text.contains("movimiento"));
+                        break;
+                    }
+                    VoiceTranscript::Pending if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(std::time::Duration::from_millis(30))
+                    }
+                    _ => panic!("sent note did not finish transcribing"),
+                }
+            }
+        }
+        assert_eq!(app.voice_transcripts(&chat).unwrap().len(), 2);
+    }
+
+    #[test]
     fn sent_voice_transcript_stays_in_the_message_and_leaves_the_draft_alone() {
         let mut app = app();
         app.composer = "An editable draft".into();
@@ -25017,6 +25106,62 @@ mod tests {
             vec![egui::Event::PointerMoved(pos), press(true)],
         );
         frame_with(&mut app, &ctx, vec![press(false)]);
+        assert_eq!(
+            app.voice_transcripts(&chat).unwrap().get("you-voice"),
+            Some(&crate::app::VoiceTranscript::Setup(None))
+        );
+        let shapes = frame_sized(&mut app, &ctx, 780.0, Vec::new());
+        assert!(shapes.iter().any(|shape| matches!(
+            &shape.shape, egui::Shape::Text(text) if text.galley.text() == "Transcribing voice messages requires a speech model on your device."
+        )));
+        assert!(
+            !app.backend
+                .take_demo_commands()
+                .iter()
+                .any(|command| matches!(command, crate::backend::Command::Download { .. }))
+        );
+        app.actions
+            .push(crate::model::Action::DismissVoiceNoteSetup {
+                chat: chat.clone(),
+                message: "you-voice".into(),
+            });
+        render(&mut app, &ctx);
+        assert!(
+            !app.voice_transcripts(&chat)
+                .unwrap()
+                .contains_key("you-voice")
+        );
+        app.actions.push(crate::model::Action::TranscribeVoiceNote {
+            chat: chat.clone(),
+            message: "you-voice".into(),
+        });
+        render(&mut app, &ctx);
+        let shapes = frame_sized(&mut app, &ctx, 780.0, Vec::new());
+        let choose = shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Choose GGUF model" => {
+                    Some(egui::Rect::from_min_size(text.pos, text.galley.size()).center())
+                }
+                _ => None,
+            })
+            .expect("the setup offers an explicit model picker");
+        for pressed in [true, false] {
+            frame_with(
+                &mut app,
+                &ctx,
+                vec![
+                    egui::Event::PointerMoved(choose),
+                    egui::Event::PointerButton {
+                        pos: choose,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        render(&mut app, &ctx);
         assert_eq!(
             app.voice_transcripts(&chat).unwrap().get("you-voice"),
             Some(&crate::app::VoiceTranscript::Pending)

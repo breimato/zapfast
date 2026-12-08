@@ -177,8 +177,8 @@ ends dictation. Audio is held in memory and transcribed on your device.
 
 Choose **Transcribe**, the text icon beside a voice message you sent. ZapFast downloads the
 voice note if needed and converts it to selectable text under the same message
-using the local dictation model. If you have not configured a model yet, choose
-its GGUF file when prompted. The text is kept in memory while you stay in that
+using the local dictation model. If you have not configured a model yet, the message
+shows a download link. Download the recommended model, then choose its GGUF file. The text is kept in memory while you stay in that
 conversation. It is not sent to anyone or added to your chat history.
 
 ## Selecting messages

@@ -2999,11 +2999,20 @@ pub enum Action {
         chat: ChatId,
         message: String,
     },
-    /// Plays or pauses a downloaded voice or audio message.
+    /// Requests a local transcript for this sent note.
     TranscribeVoiceNote {
         chat: ChatId,
         message: String,
     },
+    ChooseVoiceNoteModel {
+        chat: ChatId,
+        message: String,
+    },
+    DismissVoiceNoteSetup {
+        chat: ChatId,
+        message: String,
+    },
+    /// Plays or pauses a downloaded voice or audio message.
     PlayVoice {
         message: String,
         path: PathBuf,

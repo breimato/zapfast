@@ -8,7 +8,7 @@ pub(crate) enum VoiceTranscript {
     Pending,
     Text(String),
     Failed,
-    ReplaceModel,
+    Setup(Option<Error>),
 }
 
 #[derive(Default)]
@@ -20,7 +20,7 @@ pub(super) struct VoiceTranscripts {
 
 struct PendingVoiceTranscript {
     id: String,
-    replace_model: bool,
+    model: Option<std::path::PathBuf>,
     job: Option<Job>,
 }
 
@@ -64,17 +64,25 @@ impl App {
         }
     }
 
-    pub(super) fn start_voice_transcription(&mut self, chat: ChatId, message: String) {
+    pub(super) fn dismiss_voice_note_setup(&mut self, chat: &str, message: &str) {
+        if matches!(
+            self.voice_transcripts(chat)
+                .and_then(|entries| entries.get(message)),
+            Some(VoiceTranscript::Setup(_))
+        ) {
+            self.voice_transcripts.entries.remove(message);
+        }
+    }
+
+    pub(super) fn start_voice_transcription(
+        &mut self,
+        chat: ChatId,
+        message: String,
+        choose: bool,
+    ) {
         let Some(media) = self.voice_note_for_transcription(&chat, &message) else {
             return;
         };
-        if media.path.is_none() && !self.link.is_connected() {
-            self.toast_error(gettext(
-                self.locale,
-                "Connect to download this voice message.",
-            ));
-            return;
-        }
         let download = media.path.is_none();
         if self.voice_transcripts(&chat).is_none() {
             self.voice_transcripts = VoiceTranscripts {
@@ -89,14 +97,30 @@ impl App {
             ));
             return;
         }
-        let replace_model =
-            self.voice_transcripts.entries.get(&message) == Some(&VoiceTranscript::ReplaceModel);
+        let entry = self.voice_transcripts.entries.get(&message);
+        if choose && !matches!(entry, Some(VoiceTranscript::Setup(_))) {
+            return;
+        }
+        let model = self.settings.dictation_model.clone();
+        if !choose && model.as_ref().is_none_or(|path| !path.is_file()) {
+            self.voice_transcripts
+                .entries
+                .insert(message, VoiceTranscript::Setup(model.map(|_| Error::Model)));
+            return;
+        }
+        if download && !self.link.is_connected() {
+            self.toast_error(gettext(
+                self.locale,
+                "Connect to download this voice message.",
+            ));
+            return;
+        }
         self.voice_transcripts
             .entries
             .insert(message.clone(), VoiceTranscript::Pending);
         self.voice_transcripts.pending = Some(PendingVoiceTranscript {
             id: message.clone(),
-            replace_model,
+            model: if choose { None } else { model },
             job: None,
         });
         if download {
@@ -146,13 +170,13 @@ impl App {
         };
         if pending.job.is_none() {
             if let Some(audio) = &media.path {
-                let model = if pending.replace_model {
-                    None
-                } else {
-                    self.settings.dictation_model.clone()
-                };
-                pending.job =
-                    Job::voice_note(model, audio.clone(), self.locale, self.waker.clone()).ok();
+                pending.job = Job::voice_note(
+                    pending.model.take(),
+                    audio.clone(),
+                    self.locale,
+                    self.waker.clone(),
+                )
+                .ok();
                 if pending.job.is_none() {
                     self.finish_voice_transcription(pending.id, Err(Error::Worker));
                     return;
@@ -166,6 +190,9 @@ impl App {
             loop {
                 match job.events.try_recv() {
                     Ok(Event::Validated(path)) => {
+                        self.voice_transcripts
+                            .entries
+                            .retain(|_, entry| !matches!(entry, VoiceTranscript::Setup(_)));
                         if self.settings.dictation_model.as_ref() != Some(&path) {
                             self.settings.dictation_model = Some(path);
                             self.mark_settings_dirty();
@@ -194,13 +221,9 @@ impl App {
                 self.voice_transcripts.entries.remove(&id);
                 return;
             }
+            Err(error @ (Error::Model | Error::Language)) => VoiceTranscript::Setup(Some(error)),
             Err(error) => {
                 let message = match error {
-                    Error::Model => gettext(self.locale, "Choose a compatible GGUF model."),
-                    Error::Language => gettext(
-                        self.locale,
-                        "This model does not support the interface language.",
-                    ),
                     Error::AudioFile => gettext(self.locale, "Could not read the voice message."),
                     Error::Empty => gettext(
                         self.locale,
@@ -209,11 +232,7 @@ impl App {
                     _ => gettext(self.locale, "Could not transcribe the voice message."),
                 };
                 self.toast_error(message);
-                if matches!(error, Error::Model | Error::Language) {
-                    VoiceTranscript::ReplaceModel
-                } else {
-                    VoiceTranscript::Failed
-                }
+                VoiceTranscript::Failed
             }
         };
         self.voice_transcripts.entries.insert(id, entry);

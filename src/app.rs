@@ -677,6 +677,8 @@ pub struct App {
     voice_wanted: Option<(ChatId, String, Instant)>,
     /// Active voice recorder.
     pub recording: Option<Recorder>,
+    #[cfg(any(test, feature = "demo"))]
+    pub(crate) demo_microphone: bool,
     pub(crate) dictation: Option<dictation::Dictation>,
     voice_transcripts: voice_transcripts::VoiceTranscripts,
     /// A voice message the worker refused, kept with its chat so it can be
@@ -1708,6 +1710,8 @@ impl App {
             voice_clip_chat: None,
             voice_wanted: None,
             recording: None,
+            #[cfg(any(test, feature = "demo"))]
+            demo_microphone: false,
             dictation: None,
             voice_transcripts: Default::default(),
             media_hold: None,
@@ -8838,7 +8842,13 @@ impl App {
                 self.forget_unstaged_pictures();
             }
             Action::TranscribeVoiceNote { chat, message } => {
-                self.start_voice_transcription(chat, message);
+                self.start_voice_transcription(chat, message, false);
+            }
+            Action::ChooseVoiceNoteModel { chat, message } => {
+                self.start_voice_transcription(chat, message, true);
+            }
+            Action::DismissVoiceNoteSetup { chat, message } => {
+                self.dismiss_voice_note_setup(&chat, &message);
             }
             Action::PlayVoice { message, path } => self.play_voice(message, path),
             Action::PlayVideo { message, path } => self.play_video(message, path),
@@ -8897,9 +8907,9 @@ impl App {
                     self.dictation = None;
                     self.picker = None;
                     self.composer_tools_open = false;
-                    // An offline demo never opens the microphone.
+                    // Scripted demos use synthetic sound. The interactive microphone preview opts in.
                     #[cfg(any(test, feature = "demo"))]
-                    let recorder = if self.backend.is_offline() {
+                    let recorder = if self.backend.is_offline() && !self.demo_microphone {
                         Recorder::simulated(self.waker.clone())
                     } else {
                         Recorder::start(self.waker.clone())
